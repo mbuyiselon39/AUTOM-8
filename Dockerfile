@@ -13,8 +13,7 @@ RUN apk add --no-cache \
     cairo-dev \
     pango-dev \
     chromium \
-    curl \
-    && npm install --global bun@1.3.5
+    curl
 
 ENV PUPPETEER_SKIP_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
@@ -24,8 +23,8 @@ WORKDIR /usr/src/autom8
 
 COPY . .
 
-RUN bun install --frozen-lockfile \
-    && bun run build:docker
+RUN npm install --no-audit --no-fund \
+    && npm run build:docker
 
 RUN chown -R node:node .
 
@@ -33,4 +32,4 @@ USER node
 
 EXPOSE 3000
 
-CMD ["bun", "run", "start"]
+CMD ["npm", "run", "start"]
