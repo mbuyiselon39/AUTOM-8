@@ -1,53 +1,57 @@
-name: Node CI
+name: Autom8 CI
+
 on:
-    push:
-        branches:
-            - main
-    pull_request:
-        branches:
-            - '*'
-    workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: ["*"]
+  workflow_dispatch:
+
 permissions:
-    contents: read
+  contents: read
+
+concurrency:
+  group: autom8-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-    build:
-        strategy:
-            matrix:
-                platform: [ubuntu-latest]
-                node-version: [24.15.0]
-        runs-on: ${{ matrix.platform }}
-        env:
-            PUPPETEER_SKIP_DOWNLOAD: true
-        steps:
-            - uses: actions/checkout@v6
-            - uses: pnpm/action-setup@v4
-              with:
-                  version: 10.26.0
-            - name: Use Node.js ${{ matrix.node-version }}
-              uses: actions/setup-node@v6
-              with:
-                  node-version: ${{ matrix.node-version }}
-                  cache: 'pnpm'
-                  cache-dependency-path: 'pnpm-lock.yaml'
-            - run: pnpm install
-            - run: pnpm lint
-            - run: pnpm build
-              env:
-                  NODE_OPTIONS: '--max_old_space_size=4096'
-            - run: pnpm test:coverage
-            - name: Cypress install
-              run: pnpm cypress install
-            - name: Install dependencies (Cypress Action)
-              uses: cypress-io/github-action@v7.1.5
-              with:
-                  working-directory: ./
-                  runTests: false
-            - name: Cypress test
-              uses: cypress-io/github-action@v7.1.5
-              with:
-                  install: false
-                  working-directory: packages/server
-                  start: pnpm start
-                  wait-on: 'http://localhost:3000'
-                  wait-on-timeout: 120
-                  browser: chrome
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      NODE_OPTIONS: --max-old-space-size=4096
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.5
+
+      - name: Install dependencies from the committed lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Build production client
+        run: bun run build
+
+      - name: Verify built SPA entry and JavaScript bundle
+        shell: bash
+        run: |
+          test -s dist/client/index.html
+          if grep -q '/src/client/main.tsx' dist/client/index.html; then
+            echo "Production HTML still points to the uncompiled TypeScript entry."
+            exit 1
+          fi
+          asset="$(grep -oE 'src="[^"]+\.js"' dist/client/index.html | head -n 1 | cut -d '"' -f 2)"
+          test -n "$asset"
+          test -s "dist/client${asset#/}"
+          echo "Built SPA entry and JavaScript bundle are present: $asset"
+
+      - name: Run Agentflow tests
+        run: bun run test

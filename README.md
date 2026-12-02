@@ -49,15 +49,15 @@ packages/
 
 ## ⚡ Quick Start
 
-Prerequisites: Node.js ^24, pnpm ^10.
+Prerequisites: Node.js 24 and Bun 1.3.5 (the repository's committed `bun.lock` is the dependency source of truth).
 
 ```bash
-pnpm install
-pnpm build
-pnpm start
+bun install --frozen-lockfile
+bun run build
+bun run start
 ```
 
-Then open http://localhost:3000 — the app lands on **Tenders** by default.
+Then open http://localhost:3000 — the app lands on **Tenders** by default. The Vite client build is emitted to `dist/client`.
 
 ### Autom8 configuration (`.env`)
 
