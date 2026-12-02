@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, Download, FilePlus2, Plus, RefreshCw, Save, ShieldAlert, Trash2 } from 'lucide-react'
+import { CheckCircle2, Download, FilePlus2, Plus, RefreshCw, Save, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
 import { apiDownloadFile, apiRequest, apiUploadWithProgress } from '../lib/api'
 import type {
     AuthorisedSignatory,
@@ -51,6 +51,7 @@ export function VaultView() {
     const [expiryDate, setExpiryDate] = useState('')
     const [docVerified, setDocVerified] = useState(true)
     const [uploadingDoc, setUploadingDoc] = useState(false)
+    const [extractingFromDocs, setExtractingFromDocs] = useState(false)
 
     const loadVault = useCallback(async () => {
         setLoading(true)
@@ -169,18 +170,58 @@ export function VaultView() {
             if (expiryDate) fd.append('expiryDate', expiryDate)
             fd.append('verified', String(docVerified))
 
-            const doc = await apiUploadWithProgress<VaultDocument>('/api/autom8/vault/documents', fd)
+            const doc = await apiUploadWithProgress<VaultDocument & { autoFilledProfileFields?: string[] }>(
+                '/api/autom8/vault/documents',
+                fd
+            )
             setUploadFile(null)
             setDocTitle('')
             setDocNumber('')
             setIssueDate('')
             setExpiryDate('')
-            setNotice(`Uploaded ${doc.title} (v${doc.version})${doc.vectorized ? ' and indexed into RAG vector vault.' : '.'}`)
+            const autoNote =
+                doc.autoFilledProfileFields && doc.autoFilledProfileFields.length > 0
+                    ? ` · Auto-populated profile fields: ${doc.autoFilledProfileFields.join(', ')}.`
+                    : ''
+            setNotice(`Uploaded ${doc.title} (v${doc.version})${doc.vectorized ? ' and indexed into RAG vector vault.' : '.'}${autoNote}`)
             await loadVault()
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Document upload failed.')
         } finally {
             setUploadingDoc(false)
+        }
+    }
+
+    const handleAutofillFromDocs = async () => {
+        setExtractingFromDocs(true)
+        setError(null)
+        setNotice(null)
+        try {
+            const res = await apiRequest<{
+                processedDocuments: number
+                autoFilledProfileFields: string[]
+                profile: CompanyProfile
+            }>('/api/autom8/vault/autofill-from-docs', {
+                method: 'POST',
+                body: JSON.stringify({})
+            })
+            setProfile(res.profile)
+            await loadVault()
+            if (res.autoFilledProfileFields.length > 0) {
+                setNotice(
+                    `Scanned ${res.processedDocuments} uploaded Vault document(s) and auto-populated: ${res.autoFilledProfileFields.join(
+                        ', '
+                    )}.`
+                )
+            } else {
+                setNotice(
+                    `Scanned ${res.processedDocuments} uploaded Vault document(s). All detectable profile fields are already populated.`
+                )
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to extract profile details from uploaded documents.')
+        } finally {
+            setExtractingFromDocs(false)
         }
     }
 
@@ -505,14 +546,25 @@ export function VaultView() {
                                     1, SBD 4, SBD 6.1 and tender bidder schedules.
                                 </p>
                             </div>
-                            <button
-                                type='submit'
-                                disabled={savingProfile}
-                                className='inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#0F766E] hover:bg-[#0D9488] text-white text-xs font-medium cursor-pointer'
-                            >
-                                <Save className='w-3.5 h-3.5' />
-                                <span>{savingProfile ? 'Saving & Indexing...' : 'Save Profile'}</span>
-                            </button>
+                            <div className='flex flex-wrap items-center gap-2'>
+                                <button
+                                    type='button'
+                                    disabled={extractingFromDocs || documents.length === 0}
+                                    onClick={() => void handleAutofillFromDocs()}
+                                    className='inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] disabled:opacity-50 text-[#0F766E] text-xs font-medium cursor-pointer'
+                                >
+                                    <Sparkles className='w-3.5 h-3.5' />
+                                    <span>{extractingFromDocs ? 'Extracting from Docs...' : 'Auto-Fill from Uploaded Docs'}</span>
+                                </button>
+                                <button
+                                    type='submit'
+                                    disabled={savingProfile}
+                                    className='inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#0F766E] hover:bg-[#0D9488] text-white text-xs font-medium cursor-pointer'
+                                >
+                                    <Save className='w-3.5 h-3.5' />
+                                    <span>{savingProfile ? 'Saving & Indexing...' : 'Save Profile'}</span>
+                                </button>
+                            </div>
                         </div>
 
                         <div className='grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4'>
@@ -1374,10 +1426,19 @@ export function VaultView() {
                     </form>
 
                     <div className='lg:col-span-8 bg-white border border-[#E2E8F0] rounded-lg overflow-hidden'>
-                        <div className='px-4 py-3 border-b border-[#E2E8F0]'>
+                        <div className='px-4 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2'>
                             <h2 className='font-display text-sm font-semibold text-[#0F172A]'>
                                 Vault Document Repository & Version History
                             </h2>
+                            <button
+                                type='button'
+                                disabled={extractingFromDocs || documents.length === 0}
+                                onClick={() => void handleAutofillFromDocs()}
+                                className='inline-flex items-center gap-1.5 px-3 py-1 rounded border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] disabled:opacity-50 text-[#0F766E] text-xs font-medium cursor-pointer'
+                            >
+                                <Sparkles className='w-3.5 h-3.5' />
+                                <span>{extractingFromDocs ? 'Extracting...' : 'Auto-Fill Profile from Docs'}</span>
+                            </button>
                         </div>
                         {documents.length === 0 ? (
                             <div className='p-8 text-center text-xs text-[#64748B]'>

@@ -22,6 +22,7 @@ export async function recordAuditLog(params: {
         | 'tender_deadline'
         | 'tender_submission'
         | 'tender_outcome'
+        | 'safety_file'
     entityId: string | number
     action: string
     details?: Record<string, unknown>

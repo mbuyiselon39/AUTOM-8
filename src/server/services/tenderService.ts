@@ -6,6 +6,7 @@ import {
     tenderExports,
     tenderFiles,
     tenderFormFields,
+    tenderPricingSchedules,
     tenders,
     type DisqualificationFlagItem,
     type EvaluationCriteriaJson,
@@ -15,6 +16,7 @@ import {
     type StrategicAdviceItem,
     type TenderBriefingJson
 } from '../../db/schema.ts'
+import { resolveFieldValue, type MinimalCompanyProfile, type MinimalFormField, type TenderFillContext } from '../../shared/pdfFillCore.ts'
 import { GEMINI_TEXT_MODEL, generateStructuredJson, generateTextContent, ThinkingLevel, Type } from '../lib/gemini.ts'
 import { cleanText } from '../lib/security.ts'
 import { readStorageFile, saveStorageFile, deleteStorageFile } from '../lib/storage.ts'
@@ -28,6 +30,7 @@ import {
     generateTechnicalProposalDocx,
     mergePdfBuffers
 } from './exportGenerators.ts'
+import { fillPdfBufferOnServer } from './pdfServerFiller.ts'
 import { retrieveRelevantVaultChunks } from './ragService.ts'
 import { computeVaultComplianceCoverage, getOrCreateProfile, listVaultDocuments, updateCompanyProfile } from './vaultService.ts'
 
@@ -203,6 +206,7 @@ export async function createTenderWithFiles(params: {
     const avgConfidence = fileOutputs.length > 0 ? fileOutputs.reduce((sum, f) => sum + f.confidence, 0) / fileOutputs.length : 0
 
     let extractedMeta: {
+        tenderTitle?: string
         tenderNumber?: string
         issuingOrganization?: string
         closingDate?: string
@@ -230,6 +234,7 @@ export async function createTenderWithFiles(params: {
                 responseSchema: {
                     type: Type.OBJECT,
                     properties: {
+                        tenderTitle: { type: Type.STRING },
                         tenderNumber: { type: Type.STRING },
                         issuingOrganization: { type: Type.STRING },
                         closingDate: { type: Type.STRING },
@@ -252,6 +257,7 @@ export async function createTenderWithFiles(params: {
     const [updatedTender] = await db
         .update(tenders)
         .set({
+            title: params.title?.trim() || extractedMeta.tenderTitle?.trim() || tender.title,
             referenceNumber: params.referenceNumber?.trim() || extractedMeta.tenderNumber || tender.referenceNumber,
             issuingOrganization: params.issuingOrganization?.trim() || extractedMeta.issuingOrganization || tender.issuingOrganization,
             closingDate: params.closingDate?.trim() || extractedMeta.closingDate || tender.closingDate,
@@ -641,7 +647,93 @@ export async function updateAdviceDecision(params: {
 export async function autofillTenderForms(params: { userId: string; actorEmail: string; tenderId: number }) {
     const detail = await getTenderDetail(params.userId, params.tenderId)
     const profile = await getOrCreateProfile(params.userId, detail.tender.companyId)
+    const allVaultDocs = await listVaultDocuments(params.userId, profile.id)
+    const activeVaultDocs = allVaultDocs.filter((d) => d.status !== 'superseded')
+    const [pricingSchedule] = await db
+        .select()
+        .from(tenderPricingSchedules)
+        .where(and(eq(tenderPricingSchedules.tenderId, params.tenderId), eq(tenderPricingSchedules.userId, params.userId)))
+        .limit(1)
+
     const fullText = detail.files.map((f) => f.extractedText || '').join('\n\n')
+
+    // Fall back to uploaded Vault documents whenever a scalar profile field is blank
+    const findDocFallback = (categories: string[], pattern: RegExp): { value: string; docTitle: string } => {
+        for (const doc of activeVaultDocs.filter((d) => categories.includes(d.category))) {
+            const m = (doc.extractedText || '').match(pattern)
+            if (m && (m[1] || m[0])) {
+                return { value: (m[1] || m[0]).trim(), docTitle: doc.title }
+            }
+            if (doc.docNumber?.trim() && pattern.test(doc.docNumber.trim())) {
+                return { value: doc.docNumber.trim(), docTitle: doc.title }
+            }
+        }
+        return { value: '', docTitle: '' }
+    }
+
+    const docSourceMap: Record<string, string> = {}
+    const regFallback = !profile.registrationNumber
+        ? findDocFallback(['registration', 'company_profile', 'csd'], /\b(\d{4}\/\d{6}\/\d{2})\b/)
+        : { value: '', docTitle: '' }
+    if (regFallback.value) docSourceMap.registrationNumber = regFallback.docTitle
+
+    const csdFallback = !profile.csdNumber
+        ? findDocFallback(['csd', 'registration', 'company_profile'], /\b(MAAA\d{7})\b/i)
+        : { value: '', docTitle: '' }
+    if (csdFallback.value) docSourceMap.csdNumber = csdFallback.docTitle
+
+    const taxFallback = !profile.taxPin
+        ? findDocFallback(['tax', 'csd'], /(?:pin|tax\s*compliance\s*(?:pin|code))[^A-Z0-9]{0,12}([A-Z0-9]{8,14})/i)
+        : { value: '', docTitle: '' }
+    if (taxFallback.value) docSourceMap.taxPin = taxFallback.docTitle
+
+    const vatFallback = !profile.vatNumber
+        ? findDocFallback(['tax', 'registration', 'csd', 'company_profile'], /\bVAT[^0-9]{0,16}(4\d{9})\b/i)
+        : { value: '', docTitle: '' }
+    if (vatFallback.value) docSourceMap.vatNumber = vatFallback.docTitle
+
+    const bbbeeDoc = activeVaultDocs.find((d) => d.category === 'bbbee')
+    const bbbeeFallback = !profile.bbbeeLevel
+        ? findDocFallback(['bbbee', 'company_profile'], /\b(?:b-?bbee|contributor)\s*(?:status\s*)?(level\s*[1-8])\b/i)
+        : { value: '', docTitle: '' }
+    if (bbbeeFallback.value) docSourceMap.bbbeeLevel = bbbeeFallback.docTitle
+
+    const cidbFallback = !profile.cidbGrading
+        ? findDocFallback(['certification', 'company_profile'], /\b([1-9](?:CE|GB|ME|EP|EB|PE|SH|SI|SJ|SK|SL|SM|SN|SO|SP|SQ))\b/i)
+        : { value: '', docTitle: '' }
+    if (cidbFallback.value) docSourceMap.cidbGrading = cidbFallback.docTitle
+
+    const resolvedProfile: MinimalCompanyProfile & {
+        taxComplianceStatus?: string | null
+        csdStatus?: string | null
+        bbbeeCertificateNumber?: string | null
+        bbbeeExpiryDate?: string | null
+        capabilityStatement?: string | null
+        teamMembers?: typeof profile.teamMembers
+    } = {
+        ...profile,
+        tradingName: profile.tradingName || profile.companyName || '',
+        registrationNumber: profile.registrationNumber || regFallback.value,
+        taxPin: profile.taxPin || taxFallback.value,
+        vatNumber: profile.vatNumber || vatFallback.value,
+        csdNumber: profile.csdNumber || csdFallback.value,
+        bbbeeLevel: profile.bbbeeLevel || bbbeeFallback.value,
+        bbbeeCertificateNumber: profile.bbbeeCertificateNumber || bbbeeDoc?.docNumber || '',
+        bbbeeExpiryDate: profile.bbbeeExpiryDate || bbbeeDoc?.expiryDate || '',
+        cidbGrading: profile.cidbGrading || cidbFallback.value,
+        postalAddress: profile.postalAddress || profile.billingAddress || profile.physicalAddress || ''
+    }
+
+    const tenderContext: TenderFillContext = {
+        title: detail.tender.title,
+        referenceNumber: detail.tender.referenceNumber,
+        issuingOrganization: detail.tender.issuingOrganization
+    }
+
+    const firmPricingTotal =
+        pricingSchedule && Number(pricingSchedule.grandTotal) > 0
+            ? `R ${Number(pricingSchedule.grandTotal).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : ''
 
     const ragChunks = await retrieveRelevantVaultChunks({
         userId: params.userId,
@@ -688,27 +780,28 @@ ${ragContext}`,
         }
     }
 
-    const findSnippet = (keyword: string): { snippet: string; page: number } => {
-        for (const file of detail.files) {
-            const pages = file.parsedElements?.pages || []
-            for (const p of pages) {
-                const idx = p.text.toLowerCase().indexOf(keyword.toLowerCase())
-                if (idx >= 0) {
-                    const start = Math.max(0, idx - 80)
-                    return {
-                        snippet: p.text
-                            .slice(start, start + 340)
-                            .replace(/\s+/g, ' ')
-                            .trim(),
-                        page: p.pageNumber
+    const findSnippet = (keywords: string | string[]): { snippet: string; page: number | null } => {
+        const list = (Array.isArray(keywords) ? keywords : [keywords]).filter((k) => k && k.trim().length > 0)
+        for (const keyword of list) {
+            const kwLower = keyword.toLowerCase()
+            for (const file of detail.files) {
+                const pages = file.parsedElements?.pages || []
+                for (const p of pages) {
+                    const idx = p.text.toLowerCase().indexOf(kwLower)
+                    if (idx >= 0) {
+                        const start = Math.max(0, idx - 80)
+                        return {
+                            snippet: p.text
+                                .slice(start, start + 340)
+                                .replace(/\s+/g, ' ')
+                                .trim(),
+                            page: p.pageNumber
+                        }
                     }
                 }
             }
         }
-        return {
-            snippet: detail.files[0]?.parsedElements?.pages?.[0]?.text?.slice(0, 280) || '',
-            page: 1
-        }
+        return { snippet: '', page: null }
     }
 
     const makeField = (input: {
@@ -719,7 +812,9 @@ ${ragContext}`,
         value?: string | null
         source: string
         sourceDocument?: string
-        keyword: string
+        keyword: string | string[]
+        pageOverride?: number | null
+        snippetOverride?: string
         mandatory?: boolean
         confidenceIfPresent?: number
     }) => {
@@ -727,7 +822,7 @@ ${ragContext}`,
         const hasVal = val.length > 0
         const confidence = hasVal ? input.confidenceIfPresent ?? 0.94 : 0
         const status = !hasVal ? 'missing' : confidence < LOW_CONFIDENCE_THRESHOLD ? 'needs_review' : 'auto_filled'
-        const { snippet, page } = findSnippet(input.keyword)
+        const found = findSnippet(input.keyword)
         return {
             formType: input.formType,
             formLabel: input.formLabel,
@@ -737,8 +832,8 @@ ${ragContext}`,
             aiSuggestedValue: val,
             source: input.source,
             sourceDocument: input.sourceDocument || 'Company Profile',
-            sourcePage: page,
-            originalSnippet: snippet,
+            sourcePage: input.pageOverride ?? found.page,
+            originalSnippet: input.snippetOverride ?? found.snippet,
             confidence,
             mandatory: input.mandatory ?? true,
             status
@@ -758,58 +853,84 @@ ${ragContext}`,
           }`
         : ''
 
-    const sbd1Snippet = findSnippet('SBD 1')
-    const sbd4Snippet = findSnippet('SBD 4')
-    const sbd6Snippet = findSnippet('SBD 6.1')
-    const pricingSnippet = findSnippet('Pricing')
+    const isTaxCompliant = ['active', 'compliant', 'verified'].includes((profile.taxComplianceStatus || '').toLowerCase())
+    const isCsdCompliant = ['active', 'compliant', 'verified'].includes((profile.csdStatus || '').toLowerCase())
+    const signatoryName = profile.authorisedSignatories?.[0]?.name || profile.directors?.[0]?.name || ''
+    const signatoryCapacity = profile.authorisedSignatories?.[0]?.title || profile.directors?.[0]?.role || ''
 
-    const rawFields = [
-        // SBD 1: Invitation to Bid
+    const sbd1Snippet = findSnippet(['SBD 1', 'Invitation to Bid', 'Contractor is'])
+    const sbd4Snippet = findSnippet(['SBD 4', 'Declaration of Interest', 'Bidder’s Disclosure'])
+    const sbd6Snippet = findSnippet(['SBD 6.1', 'Preference Points', 'B-BBEE'])
+    const pricingSnippet = findSnippet(['Total of the Prices', 'Pricing Schedule', 'Price List', 'Total Bid Price'])
+
+    const statutoryFields = [
+        // SBD 1 / Bidder Identification
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_bid_number',
-            label: 'Bid / Tender Number',
+            label: 'Bid / Tender / Contract Number',
             value: detail.tender.referenceNumber,
             source: 'tender',
             sourceDocument: detail.files[0]?.fileName || 'Tender Document',
-            keyword: detail.tender.referenceNumber || 'Bid'
+            keyword: [detail.tender.referenceNumber || '', 'Bid Number', 'Contract Number', 'Tender Number']
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_legal_name',
-            label: 'Name of Bidder (Registered Legal Entity)',
-            value: profile.companyName,
+            label: 'Name of Bidder / Contractor (Registered Legal Entity)',
+            value: resolvedProfile.companyName,
             source: 'vault:profile',
-            keyword: 'Name of Bidder'
+            keyword: ['Name of Bidder', 'INSERT CONTRACTOR NAME', 'The Contractor is', 'Name of Tenderer']
+        }),
+        makeField({
+            formType: 'SBD_1',
+            formLabel: 'SBD 1: Invitation to Bid',
+            fieldKey: 'sbd1_trading_name',
+            label: 'Trading Name',
+            value: resolvedProfile.tradingName,
+            source: 'vault:profile',
+            keyword: ['Trading Name', 'Trading as'],
+            mandatory: false
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_registration_number',
             label: 'Company Registration Number (CIPC)',
-            value: profile.registrationNumber,
-            source: 'vault:profile',
-            keyword: 'Registration'
+            value: resolvedProfile.registrationNumber,
+            source: docSourceMap.registrationNumber ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.registrationNumber || 'Company Profile',
+            keyword: ['Registration Number', 'Reg No', 'CIPC']
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_physical_address',
             label: 'Physical Street Address',
-            value: profile.physicalAddress,
+            value: resolvedProfile.physicalAddress,
             source: 'vault:profile',
-            keyword: 'Physical Address'
+            keyword: ['Physical Address', 'Street Address', 'Business Address', 'Address']
+        }),
+        makeField({
+            formType: 'SBD_1',
+            formLabel: 'SBD 1: Invitation to Bid',
+            fieldKey: 'sbd1_postal_address',
+            label: 'Postal / Billing Address',
+            value: resolvedProfile.postalAddress,
+            source: 'vault:profile',
+            keyword: ['Postal Address', 'Billing Address', 'P.O. Box']
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_vat_number',
             label: 'VAT Registration Number',
-            value: profile.vatNumber,
-            source: 'vault:profile',
-            keyword: 'VAT',
+            value: resolvedProfile.vatNumber,
+            source: docSourceMap.vatNumber ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.vatNumber || 'Company Profile',
+            keyword: ['VAT Registration', 'VAT Number', 'VAT'],
             mandatory: false
         }),
         makeField({
@@ -817,32 +938,61 @@ ${ragContext}`,
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_tax_pin',
             label: 'SARS Tax Compliance Status PIN',
-            value: profile.taxPin,
-            source: 'vault:profile',
-            keyword: 'Tax',
-            confidenceIfPresent: profile.taxComplianceStatus === 'compliant' ? 0.96 : 0.72
+            value: resolvedProfile.taxPin,
+            source: docSourceMap.taxPin ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.taxPin || 'Company Profile',
+            keyword: ['Tax Compliance', 'Tax PIN', 'TCS', 'SARS'],
+            confidenceIfPresent: isTaxCompliant ? 0.96 : 0.78
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_csd_number',
             label: 'Central Supplier Database (CSD) MAAA Number',
-            value: profile.csdNumber,
-            source: 'vault:profile',
-            keyword: 'CSD',
-            confidenceIfPresent: profile.csdStatus === 'compliant' ? 0.97 : 0.75
+            value: resolvedProfile.csdNumber,
+            source: docSourceMap.csdNumber ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.csdNumber || 'Company Profile',
+            keyword: ['CSD', 'MAAA', 'Central Supplier'],
+            confidenceIfPresent: isCsdCompliant ? 0.97 : 0.78
         }),
         makeField({
             formType: 'SBD_1',
             formLabel: 'SBD 1: Invitation to Bid',
             fieldKey: 'sbd1_contact_email',
-            label: 'Authorized Contact Email & Telephone',
-            value:
-                profile.contactEmail || profile.contactPhone
-                    ? `${profile.contactEmail || ''} ${profile.contactPhone ? `(${profile.contactPhone})` : ''}`.trim()
-                    : '',
+            label: 'Authorized Contact Email Address',
+            value: resolvedProfile.contactEmail,
             source: 'vault:profile',
-            keyword: sbd1Snippet.snippet ? 'Telephone' : 'Contact'
+            keyword: ['E-mail', 'Email Address', 'Email']
+        }),
+        makeField({
+            formType: 'SBD_1',
+            formLabel: 'SBD 1: Invitation to Bid',
+            fieldKey: 'sbd1_contact_phone',
+            label: 'Authorized Contact Telephone / Mobile',
+            value: resolvedProfile.contactPhone,
+            source: 'vault:profile',
+            keyword: ['Telephone', 'Phone', 'Mobile', 'Tel No', sbd1Snippet.snippet ? 'Contact' : 'Telephone']
+        }),
+        makeField({
+            formType: 'SBD_1',
+            formLabel: 'SBD 1: Invitation to Bid',
+            fieldKey: 'sbd1_signatory_name',
+            label: 'Authorised Signatory / Representative Name',
+            value: signatoryName,
+            source: 'vault:profile',
+            keyword: ['Authorised Signatory', 'Authorized Signatory', 'Duly Authorised', 'Signature'],
+            confidenceIfPresent: profile.authorisedSignatories?.length ? 0.93 : 0.76
+        }),
+        makeField({
+            formType: 'SBD_1',
+            formLabel: 'SBD 1: Invitation to Bid',
+            fieldKey: 'sbd1_signatory_capacity',
+            label: 'Capacity of Authorised Signatory',
+            value: signatoryCapacity,
+            source: 'vault:profile',
+            keyword: ['Capacity of Signatory', 'Capacity', 'Designation'],
+            mandatory: false,
+            confidenceIfPresent: signatoryCapacity ? 0.88 : 0
         }),
 
         // SBD 4: Declaration of Interest
@@ -853,7 +1003,7 @@ ${ragContext}`,
             label: 'Directors / Trustees / Members / Shareholders (Full Names & IDs)',
             value: directorSummary,
             source: 'vault:profile',
-            keyword: sbd4Snippet.snippet ? 'SBD 4' : 'Director',
+            keyword: sbd4Snippet.snippet ? ['SBD 4', 'Directors'] : ['Director', 'Shareholder', 'Member'],
             confidenceIfPresent: (profile.directors?.length ?? 0) > 0 ? 0.9 : 0
         }),
         makeField({
@@ -864,8 +1014,8 @@ ${ragContext}`,
             value: 'No — requires final signatory verification before signature',
             source: 'manual',
             sourceDocument: 'Statutory Declaration Rule',
-            keyword: 'employed by the state',
-            confidenceIfPresent: 0.65 // Intentionally < 0.80 so human confirms statutory declaration!
+            keyword: ['employed by the state', 'SBD 4'],
+            confidenceIfPresent: 0.65
         }),
         makeField({
             formType: 'SBD_4',
@@ -875,7 +1025,7 @@ ${ragContext}`,
             value: 'None declared — confirm prior to signing',
             source: 'manual',
             sourceDocument: 'Statutory Declaration Rule',
-            keyword: 'enterprise',
+            keyword: ['related enterprise', 'common directorship', 'SBD 4'],
             confidenceIfPresent: 0.68
         }),
 
@@ -885,21 +1035,25 @@ ${ragContext}`,
             formLabel: 'SBD 6.1: Preference Points Claim Form',
             fieldKey: 'sbd61_bbbee_level',
             label: 'B-BBEE Status Level of Contributor',
-            value: profile.bbbeeLevel,
-            source: 'vault:profile',
-            keyword: sbd6Snippet.snippet ? 'B-BBEE' : 'Preference',
-            confidenceIfPresent: profile.bbbeeExpiryDate ? 0.92 : 0.74
+            value: resolvedProfile.bbbeeLevel,
+            source: docSourceMap.bbbeeLevel ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.bbbeeLevel || 'Company Profile',
+            keyword: sbd6Snippet.snippet ? ['B-BBEE', 'SBD 6.1'] : ['B-BBEE', 'Preference Points'],
+            confidenceIfPresent: resolvedProfile.bbbeeExpiryDate ? 0.92 : 0.78
         }),
         makeField({
             formType: 'SBD_6_1',
             formLabel: 'SBD 6.1: Preference Points Claim Form',
             fieldKey: 'sbd61_bbbee_cert_no',
             label: 'B-BBEE Certificate / Sworn Affidavit Reference & Expiry',
-            value: profile.bbbeeCertificateNumber
-                ? `${profile.bbbeeCertificateNumber}${profile.bbbeeExpiryDate ? ` (Exp: ${profile.bbbeeExpiryDate})` : ''}`
+            value: resolvedProfile.bbbeeCertificateNumber
+                ? `${resolvedProfile.bbbeeCertificateNumber}${
+                      resolvedProfile.bbbeeExpiryDate ? ` (Exp: ${resolvedProfile.bbbeeExpiryDate})` : ''
+                  }`
                 : '',
-            source: 'vault:profile',
-            keyword: 'Certificate'
+            source: bbbeeDoc ? 'vault:document' : 'vault:profile',
+            sourceDocument: bbbeeDoc?.title || 'Company Profile',
+            keyword: ['B-BBEE Certificate', 'Sworn Affidavit', 'SANAS']
         }),
         makeField({
             formType: 'SBD_6_1',
@@ -908,8 +1062,8 @@ ${ragContext}`,
             label: 'Specific Goals Points Claimed (HDI / Youth / Women / Locality)',
             value: directorSummary ? `Ownership basis from director registry: ${directorSummary}` : '',
             source: 'vault:profile',
-            keyword: 'Specific Goals',
-            confidenceIfPresent: 0.72
+            keyword: ['Specific Goals', 'HDI'],
+            confidenceIfPresent: 0.74
         }),
 
         // Company Info & Banking
@@ -920,16 +1074,17 @@ ${ragContext}`,
             label: 'Verified Banking Details (Bank, Branch Code, Account Number)',
             value: bankSummary,
             source: 'vault:profile',
-            keyword: 'Bank'
+            keyword: ['Banking Details', 'Bank Name', 'Account Number']
         }),
         makeField({
             formType: 'COMPANY_INFO',
             formLabel: 'Company Information & Banking Schedule',
             fieldKey: 'company_cidb',
             label: 'CIDB Contractor Grading / Industry Accreditation',
-            value: profile.cidbGrading,
-            source: 'vault:profile',
-            keyword: 'CIDB',
+            value: resolvedProfile.cidbGrading,
+            source: docSourceMap.cidbGrading ? 'vault:document' : 'vault:profile',
+            sourceDocument: docSourceMap.cidbGrading || 'Company Profile',
+            keyword: ['CIDB', 'Contractor Grading'],
             mandatory: false,
             confidenceIfPresent: 0.88
         }),
@@ -937,23 +1092,26 @@ ${ragContext}`,
         // Pricing Schedule
         makeField({
             formType: 'PRICING',
-            formLabel: 'Pricing Schedule (SBD 3.1 / 3.3)',
+            formLabel: 'Pricing Schedule (SBD 3.1 / Contract Price)',
             fieldKey: 'pricing_total_bid_amount',
             label: 'Total Firm Bid Price (Incl. VAT, ZAR)',
-            value: '',
-            source: 'manual',
-            sourceDocument: 'Commercial Pricing Required',
-            keyword: pricingSnippet.snippet ? 'Pricing' : 'Total',
-            mandatory: true
+            value: firmPricingTotal,
+            source: firmPricingTotal ? 'pricing:boq' : 'manual',
+            sourceDocument: firmPricingTotal ? 'Pricing & BOQ Schedule' : 'Commercial Pricing Required',
+            keyword: pricingSnippet.snippet
+                ? ['Total of the Prices', 'Pricing Schedule', 'Price List']
+                : ['Total Bid Price', 'Contract Price'],
+            mandatory: true,
+            confidenceIfPresent: firmPricingTotal ? 0.95 : 0
         }),
         makeField({
             formType: 'PRICING',
-            formLabel: 'Pricing Schedule (SBD 3.1 / 3.3)',
+            formLabel: 'Pricing Schedule (SBD 3.1 / Contract Price)',
             fieldKey: 'pricing_validity_period',
             label: 'Bid Validity Period Confirmation (Days)',
             value: '90 days (verify against tender special conditions)',
             source: 'tender',
-            keyword: 'validity',
+            keyword: ['validity period', 'valid for'],
             confidenceIfPresent: 0.74
         }),
 
@@ -966,8 +1124,8 @@ ${ragContext}`,
             value: draftedMethodology || profile.capabilityStatement,
             source: draftedMethodology ? 'rag' : 'vault:profile',
             sourceDocument: 'Knowledge Vault RAG Corpus',
-            keyword: 'Methodology',
-            confidenceIfPresent: draftedMethodology ? 0.78 : 0.65
+            keyword: ['Methodology', 'Scope of Work', 'Technical Specification'],
+            confidenceIfPresent: draftedMethodology ? 0.78 : 0.7
         }),
         makeField({
             formType: 'TECHNICAL',
@@ -979,9 +1137,214 @@ ${ragContext}`,
                 (profile.teamMembers || []).map((t) => `${t.name} (${t.role}, ${t.yearsExperience ?? 0} yrs)`).join('; '),
             source: draftedTeamPlan ? 'rag' : 'vault:profile',
             sourceDocument: 'Knowledge Vault RAG Corpus',
-            keyword: 'Personnel',
-            confidenceIfPresent: draftedTeamPlan ? 0.78 : 0.7
+            keyword: ['Key Personnel', 'Experience', 'Track Record'],
+            confidenceIfPresent: draftedTeamPlan ? 0.78 : 0.72
         })
+    ]
+
+    // Discover tender-specific fillable slots from actual uploaded document pages (e.g. NEC3 Contract Data, Form of Offer, Drafting Notes, inline blanks)
+    const minimalStatFields: MinimalFormField[] = statutoryFields.map((f) => ({
+        fieldKey: f.fieldKey,
+        label: f.label,
+        value: f.value,
+        formType: f.formType
+    }))
+
+    const tenderSpecificFields: typeof statutoryFields = []
+    const seenTenderSlotSigs = new Set<string>()
+    const placeholderRegex =
+        /(\[(?:DRAFTING\s*NOTE\s*:|INSERT|ENTER|TO\s*BE\s*(?:COMPLETED|FILLED|INSERTED)|CONTRACTOR|BIDDER|SUPPLIER|TENDERER)[^\]]{2,150}\]|<INSERT[^>]{2,100}>)/gi
+    const parenBlankRegex = /\(([^()\n]{3,75}:)\s*([_.\-\s]{0,35})\)/g
+
+    const addTenderField = (opts: {
+        formType: string
+        formLabel: string
+        fieldKey: string
+        label: string
+        pageNumber: number
+        snippet: string
+        fileName: string
+        sectionKind?: 'contractor' | 'employer' | 'neutral'
+        mandatory?: boolean
+    }) => {
+        const cleanLbl = opts.label.replace(/\s+/g, ' ').trim()
+        if (!cleanLbl || cleanLbl.length < 3) return
+        const resolved = resolveFieldValue(cleanLbl, minimalStatFields, resolvedProfile, tenderContext, opts.sectionKind || 'neutral')
+        if (resolved.fieldKey === 'employer_readonly') return
+
+        const val = resolved.fieldKey === 'pricing_total_bid_amount' && firmPricingTotal ? firmPricingTotal : resolved.value
+        const sig = `${opts.pageNumber}|${resolved.fieldKey !== 'unmapped' ? resolved.fieldKey : cleanLbl.toLowerCase().slice(0, 40)}`
+        if (seenTenderSlotSigs.has(sig)) return
+        seenTenderSlotSigs.add(sig)
+
+        const slug = `doc_p${opts.pageNumber}_${cleanLbl.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`.slice(0, 48)
+        const mappedKey = resolved.fieldKey !== 'unmapped' ? resolved.fieldKey : slug
+        const src = val
+            ? resolved.fieldKey === 'pricing_total_bid_amount'
+                ? 'pricing:boq'
+                : resolved.fieldKey.includes('bid_number')
+                ? 'tender'
+                : 'vault:profile'
+            : 'manual'
+
+        tenderSpecificFields.push(
+            makeField({
+                formType: opts.formType,
+                formLabel: opts.formLabel,
+                fieldKey: mappedKey,
+                label: cleanLbl,
+                value: val,
+                source: src,
+                sourceDocument: val ? (src === 'tender' ? opts.fileName : 'Company Knowledge Vault') : opts.fileName,
+                keyword: cleanLbl,
+                pageOverride: opts.pageNumber,
+                snippetOverride: opts.snippet.slice(0, 320),
+                mandatory: opts.mandatory ?? true,
+                confidenceIfPresent: val ? (resolved.fieldKey.includes('signatory') ? 0.78 : 0.94) : 0
+            })
+        )
+    }
+
+    // 1. Deterministic regex pass on parsed pages
+    const priorityPagesText: string[] = []
+    for (const file of detail.files) {
+        const pages = file.parsedElements?.pages || []
+        for (const p of pages) {
+            const lines = (p.text || '').split(/\r?\n/)
+            let secKind: 'contractor' | 'employer' | 'neutral' = 'neutral'
+            let pageInteresting = false
+
+            for (const line of lines) {
+                const trimmed = line.trim()
+                if (!trimmed) continue
+                const lower = trimmed.toLowerCase()
+                if (/\b(the employer is|employer:|part 1\s*[-–—]\s*data provided by the employer)\b/i.test(lower)) {
+                    secKind = 'employer'
+                } else if (
+                    /\b(the contractor is|data provided by the contractor|part 2\s*[-–—]|part c1|form of offer|returnable|contractor'?s details)\b/i.test(
+                        lower
+                    )
+                ) {
+                    secKind = 'contractor'
+                    pageInteresting = true
+                }
+
+                for (const m of trimmed.matchAll(placeholderRegex)) {
+                    pageInteresting = true
+                    const nice = m[0]
+                        .replace(/\[DRAFTING\s*NOTE\s*:/gi, '')
+                        .replace(/[[\]<>]/g, '')
+                        .trim()
+                    addTenderField({
+                        formType: 'CONTRACT_DATA',
+                        formLabel: `Tender Document Fields (${file.fileName})`,
+                        fieldKey: nice,
+                        label: nice,
+                        pageNumber: p.pageNumber,
+                        snippet: trimmed,
+                        fileName: file.fileName,
+                        sectionKind: 'contractor'
+                    })
+                }
+
+                for (const m of trimmed.matchAll(parenBlankRegex)) {
+                    pageInteresting = true
+                    const lbl = (m[1] || m[0]).replace(/:\s*$/, '').trim()
+                    addTenderField({
+                        formType: 'CONTRACT_DATA',
+                        formLabel: `Tender Document Fields (${file.fileName})`,
+                        fieldKey: lbl,
+                        label: lbl,
+                        pageNumber: p.pageNumber,
+                        snippet: trimmed,
+                        fileName: file.fileName,
+                        sectionKind: secKind
+                    })
+                }
+            }
+
+            if (
+                pageInteresting ||
+                /\b(contract data|form of offer|part c1|part 2|sbd\s*1|sbd\s*4|sbd\s*6\.1|returnable|total of the prices)\b/i.test(
+                    p.text || ''
+                )
+            ) {
+                priorityPagesText.push(`[FILE: ${file.fileName} | PAGE ${p.pageNumber}]\n${(p.text || '').slice(0, 2600)}`)
+            }
+        }
+    }
+
+    // 2. AI contract-form slot discovery pass on priority pages
+    if (priorityPagesText.length > 0 && process.env.GEMINI_API_KEY) {
+        try {
+            const aiSlots = await generateStructuredJson<{
+                fields: Array<{
+                    sectionCode: string
+                    sectionTitle: string
+                    label: string
+                    pageNumber: number
+                    originalSnippet: string
+                    mandatory: boolean
+                }>
+            }>({
+                systemInstruction: `Extract ALL fillable bidder/contractor/tenderer returnable fields from the supplied tender pages (such as Contract Data Part 2, Form of Offer & Acceptance, Cover Page contractor placeholders, Returnable Schedules, and SBD forms).
+Rules:
+1. NEVER include Employer/Client-only fields (like "The Employer is Airports Company South Africa").
+2. Keep labels concise and faithful to the tender text (e.g. "Contractor Registered Legal Name", "Contractor Registration Number", "Contract Data Part 2: Physical Address", "Total of the Prices (Form of Offer)").
+3. Cite exact pageNumber and short originalSnippet from the text. Return up to 18 highest-value bidder-fillable slots.`,
+                prompt: priorityPagesText.join('\n\n').slice(0, 32000),
+                thinkingLevel: ThinkingLevel.LOW,
+                responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                        fields: {
+                            type: Type.ARRAY,
+                            items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                    sectionCode: { type: Type.STRING },
+                                    sectionTitle: { type: Type.STRING },
+                                    label: { type: Type.STRING },
+                                    pageNumber: { type: Type.INTEGER },
+                                    originalSnippet: { type: Type.STRING },
+                                    mandatory: { type: Type.BOOLEAN }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+
+            const primaryFileName = detail.files[0]?.fileName || 'Tender Document'
+            for (const slot of aiSlots.fields || []) {
+                const code = (slot.sectionCode || 'CONTRACT_DATA')
+                    .toUpperCase()
+                    .replace(/[^A-Z0-9_]+/g, '_')
+                    .slice(0, 24)
+                addTenderField({
+                    formType: code || 'CONTRACT_DATA',
+                    formLabel: slot.sectionTitle || 'Tender Contract & Returnable Fields',
+                    fieldKey: slot.label,
+                    label: slot.label,
+                    pageNumber: Math.max(1, Number(slot.pageNumber || 1)),
+                    snippet: slot.originalSnippet || slot.label,
+                    fileName: primaryFileName,
+                    sectionKind: 'contractor',
+                    mandatory: slot.mandatory ?? true
+                })
+            }
+        } catch (error) {
+            console.warn('AI tender-specific slot discovery skipped:', error)
+        }
+    }
+
+    // Merge tender-specific discovered fields first, followed by statutory schedules not already duplicated
+    const coveredStatutoryKeys = new Set(tenderSpecificFields.map((f) => f.fieldKey))
+    const rawFields = [
+        ...tenderSpecificFields,
+        ...statutoryFields.filter(
+            (f) => !coveredStatutoryKeys.has(f.fieldKey) || ['PRICING', 'TECHNICAL', 'SBD_4', 'SBD_6_1'].includes(f.formType)
+        )
     ]
 
     // Add any AcroForm fields discovered in uploaded tender PDFs
@@ -992,15 +1355,8 @@ ${ragContext}`,
             if (existingKeys.has(slug)) continue
             existingKeys.add(slug)
 
-            let mappedValue = ''
-            const lower = acro.name.toLowerCase()
-            if (lower.includes('company') || lower.includes('bidder')) mappedValue = profile.companyName
-            else if (lower.includes('reg')) mappedValue = profile.registrationNumber || ''
-            else if (lower.includes('csd')) mappedValue = profile.csdNumber || ''
-            else if (lower.includes('tax') || lower.includes('pin')) mappedValue = profile.taxPin || ''
-            else if (lower.includes('vat')) mappedValue = profile.vatNumber || ''
-            else if (lower.includes('email')) mappedValue = profile.contactEmail || ''
-            else if (lower.includes('phone') || lower.includes('tel')) mappedValue = profile.contactPhone || ''
+            const resolved = resolveFieldValue(acro.name, minimalStatFields, resolvedProfile, tenderContext, 'contractor')
+            const mappedValue = resolved.fieldKey === 'employer_readonly' ? '' : resolved.value
 
             rawFields.push(
                 makeField({
@@ -1013,7 +1369,7 @@ ${ragContext}`,
                     sourceDocument: file.fileName,
                     keyword: acro.name,
                     mandatory: false,
-                    confidenceIfPresent: mappedValue ? 0.85 : 0
+                    confidenceIfPresent: mappedValue ? 0.88 : 0
                 })
             )
         }
@@ -1243,6 +1599,19 @@ export async function generateSubmissionExport(params: {
         { code: 'PRICING', title: 'Pricing Schedule', fileName: '06_Pricing_Schedule.pdf' }
     ]
 
+    // Also include any tender-specific non-SBD returnable groups discovered during autofill
+    const standardCodes = new Set([...formGroups.map((g) => g.code), 'TECHNICAL'])
+    const extraGroups = Array.from(new Set(detail.formFields.filter((f) => !standardCodes.has(f.formType)).map((f) => f.formType)))
+    extraGroups.forEach((code, idx) => {
+        const first = detail.formFields.find((f) => f.formType === code)
+        const safeCode = code.replace(/[^a-zA-Z0-9_-]/g, '_')
+        formGroups.push({
+            code,
+            title: first?.formLabel || code.replace(/_/g, ' '),
+            fileName: `06_${idx + 1}_${safeCode}_Returnable_Schedule.pdf`
+        })
+    })
+
     // Respect user/tender requested document order when supplied
     const orderedFormGroups =
         params.documentOrder && params.documentOrder.length > 0
@@ -1279,6 +1648,8 @@ export async function generateSubmissionExport(params: {
                 sourceDocument: f.sourceDocument || undefined
             }))
 
+        if (fields.length === 0) continue
+
         const pdfBuf = await generateReturnablePdf({
             tenderTitle: detail.tender.title,
             referenceNumber: detail.tender.referenceNumber || '',
@@ -1301,31 +1672,69 @@ export async function generateSubmissionExport(params: {
         })
     }
 
-    // Fill any uploaded AcroForm PDFs if present
+    // Visually & AcroForm fill uploaded tender PDFs directly on original coordinates
     const fieldLookup: Record<string, string> = {}
     for (const f of detail.formFields) {
         if (f.value) fieldLookup[f.label] = f.value
     }
+    const minimalExportFields: MinimalFormField[] = detail.formFields.map((f) => ({
+        fieldKey: f.fieldKey,
+        label: f.label,
+        value: f.value,
+        formType: f.formType
+    }))
+    const exportTenderCtx: TenderFillContext = {
+        title: detail.tender.title,
+        referenceNumber: detail.tender.referenceNumber,
+        issuingOrganization: detail.tender.issuingOrganization
+    }
+
     for (const tf of detail.files) {
-        if ((tf.parsedElements?.acroFormFields?.length ?? 0) > 0) {
+        const isPdf = tf.mimeType === 'application/pdf' || tf.fileName.toLowerCase().endsWith('.pdf')
+        if (!isPdf) continue
+
+        try {
+            const origBuf = await readStorageFile(tf.storageKey)
+            let filledBuf: Buffer | null = null
+            let filledNote = ''
+
             try {
-                const origBuf = await readStorageFile(tf.storageKey)
-                const { filledCount, pdfBuffer } = await fillAcroFormPdf(origBuf, fieldLookup)
-                if (filledCount > 0) {
-                    const filledName = `07_Filled_Original_${tf.fileName}`
-                    zipEntries.push({ name: filledName, buffer: pdfBuffer })
-                    pdfBuffersToMerge.push(pdfBuffer)
-                    manifest.push({
-                        order: manifest.length + 1,
-                        fileName: filledName,
-                        formType: 'ACROFORM',
-                        status: 'ready',
-                        notes: `Populated ${filledCount} AcroForm fields`
-                    })
+                const visualRes = await fillPdfBufferOnServer({
+                    pdfBuffer: origBuf,
+                    fields: minimalExportFields,
+                    profile,
+                    tenderContext: exportTenderCtx
+                })
+                const stampedCount = visualRes.hits.filter((h) => h.value.trim().length > 0).length
+                if (stampedCount > 0 || (tf.parsedElements?.acroFormFields?.length ?? 0) > 0) {
+                    filledBuf = Buffer.from(visualRes.filledBytes)
+                    filledNote = `Stamped ${stampedCount} detected form slots across ${visualRes.pageCount} pages`
                 }
-            } catch (err) {
-                console.warn('AcroForm fill skipped:', err)
+            } catch (visualErr) {
+                console.warn('Server visual PDF fill fallback to AcroForm:', visualErr)
+                if ((tf.parsedElements?.acroFormFields?.length ?? 0) > 0) {
+                    const { filledCount, pdfBuffer } = await fillAcroFormPdf(origBuf, fieldLookup)
+                    if (filledCount > 0) {
+                        filledBuf = pdfBuffer
+                        filledNote = `Populated ${filledCount} AcroForm fields`
+                    }
+                }
             }
+
+            if (filledBuf) {
+                const filledName = `07_Filled_Original_${tf.fileName}`
+                zipEntries.push({ name: filledName, buffer: filledBuf })
+                pdfBuffersToMerge.push(filledBuf)
+                manifest.push({
+                    order: manifest.length + 1,
+                    fileName: filledName,
+                    formType: 'FILLED_ORIGINAL_PDF',
+                    status: 'ready',
+                    notes: filledNote
+                })
+            }
+        } catch (err) {
+            console.warn('Original PDF fill skipped:', err)
         }
     }
 
@@ -1819,10 +2228,12 @@ export async function syncFieldToCompanyProfile(params: {
     const cleanVal = cleanText(params.value, 500)
     if (!cleanVal) throw new Error('Provide a non-empty value before syncing to your Company Profile.')
 
-    const patch: Record<string, string> = {}
+    const patch: Record<string, unknown> = {}
     const k = params.fieldKey.toLowerCase()
-    if (k.includes('legal_name') || k === 'company_name') patch.companyName = cleanVal
+    if (k.includes('legal_name') || k === 'company_name' || k === 'contractor_name') patch.companyName = cleanVal
+    else if (k.includes('trading_name')) patch.tradingName = cleanVal
     else if (k.includes('registration')) patch.registrationNumber = cleanVal
+    else if (k.includes('postal_address')) patch.postalAddress = cleanVal
     else if (k.includes('physical_address')) patch.physicalAddress = cleanVal
     else if (k.includes('vat')) patch.vatNumber = cleanVal
     else if (k.includes('tax_pin')) patch.taxPin = cleanVal
@@ -1831,7 +2242,14 @@ export async function syncFieldToCompanyProfile(params: {
     else if (k.includes('cidb')) patch.cidbGrading = cleanVal
     else if (k.includes('email')) patch.contactEmail = cleanVal
     else if (k.includes('phone')) patch.contactPhone = cleanVal
-    else throw new Error('This field is tender-specific and cannot be written directly to Company Profile.')
+    else if (k.includes('signatory')) {
+        const profile = await getOrCreateProfile(params.userId, detail.tender.companyId)
+        const existingSigs = profile.authorisedSignatories || []
+        const exists = existingSigs.some((s) => s.name.trim().toLowerCase() === cleanVal.toLowerCase())
+        patch.authorisedSignatories = exists
+            ? existingSigs
+            : [{ name: cleanVal, title: existingSigs[0]?.title || 'Director' }, ...existingSigs]
+    } else throw new Error('This field is tender-specific and cannot be written directly to Company Profile.')
 
     const updatedProfile = await updateCompanyProfile(params.userId, params.actorEmail, patch, detail.tender.companyId)
     return { updatedProfile, syncedField: Object.keys(patch)[0] }

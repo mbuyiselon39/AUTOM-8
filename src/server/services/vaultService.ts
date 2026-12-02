@@ -596,8 +596,10 @@ export async function uploadVaultDocument(params: {
         console.warn('Vault document text extraction failed:', error)
     }
 
-    const expiryDate = cleanText(params.expiryDate, 40)
-    const expiryState = computeDocExpiryStatus(expiryDate)
+    const providedDocNum = cleanText(params.docNumber, 100)
+    const providedIssue = cleanText(params.issueDate, 40)
+    const providedExpiry = cleanText(params.expiryDate, 40)
+    const expiryState = computeDocExpiryStatus(providedExpiry)
     const status = expiryState === 'expired' ? 'expired' : 'active'
 
     const [inserted] = await db
@@ -611,9 +613,9 @@ export async function uploadVaultDocument(params: {
             mimeType: params.file.mimetype,
             fileSize: params.file.size,
             storageKey,
-            docNumber: cleanText(params.docNumber, 100),
-            issueDate: cleanText(params.issueDate, 40),
-            expiryDate,
+            docNumber: providedDocNum,
+            issueDate: providedIssue,
+            expiryDate: providedExpiry,
             verified: Boolean(params.verified),
             verifiedBy: params.verified ? params.actorEmail : null,
             verifiedAt: params.verified ? new Date() : null,
@@ -625,22 +627,41 @@ export async function uploadVaultDocument(params: {
         })
         .returning()
 
+    let finalDoc = inserted
+    let autoFilledProfileFields: string[] = []
+
+    // Auto-extract document metadata (docNumber/issueDate/expiryDate) & populate empty Company Profile fields
+    try {
+        const mergeResult = await extractAndMergeVaultDocument({
+            userId: params.userId,
+            actorEmail: params.actorEmail,
+            companyId: profile.id,
+            doc: inserted,
+            fileBuffer: params.file.buffer,
+            mimeType: params.file.mimetype
+        })
+        finalDoc = mergeResult.updatedDoc
+        autoFilledProfileFields = mergeResult.autoFilledProfileFields
+    } catch (err) {
+        console.warn('Vault upload auto-extraction skipped:', err)
+    }
+
     if (extractedText.trim().length > 0) {
         const chunkCount = await indexDocumentChunks({
             userId: params.userId,
             companyId: profile.id,
-            documentId: inserted.id,
+            documentId: finalDoc.id,
             sourceType: 'document',
             text: extractedText,
             metadata: {
-                category: inserted.category,
-                title: inserted.title,
-                fileName: inserted.fileName
+                category: finalDoc.category,
+                title: finalDoc.title,
+                fileName: finalDoc.fileName
             }
         })
         if (chunkCount > 0) {
-            await db.update(companyDocuments).set({ vectorized: true }).where(eq(companyDocuments.id, inserted.id))
-            inserted.vectorized = true
+            await db.update(companyDocuments).set({ vectorized: true }).where(eq(companyDocuments.id, finalDoc.id))
+            finalDoc = { ...finalDoc, vectorized: true }
         }
     }
 
@@ -648,18 +669,22 @@ export async function uploadVaultDocument(params: {
         userId: params.userId,
         actorEmail: params.actorEmail,
         entityType: 'company_document',
-        entityId: inserted.id,
+        entityId: finalDoc.id,
         action: 'upload',
         details: {
             companyId: profile.id,
-            category: inserted.category,
-            title: inserted.title,
-            version: inserted.version,
-            vectorized: inserted.vectorized
+            category: finalDoc.category,
+            title: finalDoc.title,
+            version: finalDoc.version,
+            vectorized: finalDoc.vectorized,
+            autoFilledProfileFields
         }
     })
 
-    return inserted
+    return {
+        ...finalDoc,
+        autoFilledProfileFields
+    }
 }
 
 export async function updateVaultDocumentMetadata(params: {
@@ -919,18 +944,6 @@ export async function detectMasterDataConflicts(userId: string, companyId?: numb
                 })
             }
         }
-    }
-
-    if (profile.companyName && (profile.directors || []).length > 0 && (profile.authorisedSignatories || []).length === 0) {
-        conflicts.push({
-            id: 'signatory-missing',
-            field: 'Authorised Signatories',
-            profileValue: 'None configured',
-            documentTitle: 'Company Profile Master Data',
-            documentValue: `${profile.directors?.length} Director(s) listed without designated signatory limits`,
-            severity: 'medium',
-            resolved: false
-        })
     }
 
     await db
@@ -1395,5 +1408,446 @@ export async function extractCompanyDetailsFromCertificates(params: {
     return {
         extracted,
         postalDerivedFromPhysical
+    }
+}
+
+interface VaultDocAutoExtraction {
+    docNumber?: string
+    issueDate?: string
+    expiryDate?: string
+    companyName?: string
+    tradingName?: string
+    registrationNumber?: string
+    taxPin?: string
+    taxComplianceStatus?: 'compliant' | 'pending' | 'non_compliant' | ''
+    taxExpiryDate?: string
+    vatNumber?: string
+    csdNumber?: string
+    csdStatus?: 'active' | 'pending' | 'suspended' | ''
+    bbbeeLevel?: string
+    bbbeeCertificateNumber?: string
+    bbbeeExpiryDate?: string
+    cidbGrading?: string
+    contactEmail?: string
+    contactPhone?: string
+    physicalAddress?: string
+    postalAddress?: string
+    capabilityStatement?: string
+    bankingDetails?: {
+        bankName?: string
+        branchCode?: string
+        accountName?: string
+        accountNumber?: string
+        accountType?: string
+    }
+    directors?: DirectorRecord[]
+    teamMembers?: TeamMemberRecord[]
+    projectReferences?: ProjectReference[]
+    certifications?: CertificationRecord[]
+}
+
+function deterministicDocRegexExtract(text: string): Partial<VaultDocAutoExtraction> {
+    const out: Partial<VaultDocAutoExtraction> = {}
+    const regMatch = text.match(/\b(\d{4}\/\d{6}\/\d{2})\b/)
+    if (regMatch) out.registrationNumber = regMatch[1]
+
+    const csdMatch = text.match(/\b(MAAA\d{7})\b/i)
+    if (csdMatch) out.csdNumber = csdMatch[1].toUpperCase()
+
+    const vatMatch = text.match(/VAT[^0-9]{0,25}\b(4\d{9})\b/i)
+    if (vatMatch) out.vatNumber = vatMatch[1]
+
+    const emailMatch = text.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i)
+    if (emailMatch) out.contactEmail = emailMatch[0]
+
+    const bbbeeMatch = text.match(/Level\s+([1-8])\b/i)
+    if (bbbeeMatch) out.bbbeeLevel = `Level ${bbbeeMatch[1]}`
+
+    const cidbMatch = text.match(/\b([1-9](?:GB|CE|ME|EB|EP|SJ|SQ|SH|SI|SL|SO|SP))\b/i)
+    if (cidbMatch) out.cidbGrading = cidbMatch[1].toUpperCase()
+
+    return out
+}
+
+export async function extractAndMergeVaultDocument(params: {
+    userId: string
+    actorEmail: string
+    companyId: number
+    doc: typeof companyDocuments.$inferSelect
+    fileBuffer?: Buffer
+    mimeType?: string
+}): Promise<{
+    updatedDoc: typeof companyDocuments.$inferSelect
+    autoFilledProfileFields: string[]
+}> {
+    const profile = await getOrCreateProfile(params.userId, params.companyId)
+    const rawText = (params.doc.extractedText || '').trim()
+    const regexFallback = deterministicDocRegexExtract(rawText)
+
+    let aiParsed: VaultDocAutoExtraction = {}
+
+    if (process.env.GEMINI_API_KEY && (params.fileBuffer || rawText.length >= 25)) {
+        try {
+            const ai = getGeminiClient()
+            const parts: Array<Record<string, unknown>> = []
+            const lowerName = (params.doc.fileName || '').toLowerCase()
+            const resolvedMime = params.mimeType || params.doc.mimeType || 'application/pdf'
+            const isPdf = resolvedMime === 'application/pdf' || lowerName.endsWith('.pdf')
+            const isImage = resolvedMime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(lowerName)
+
+            if (params.fileBuffer && (isPdf || isImage) && params.fileBuffer.length <= 15 * 1024 * 1024) {
+                parts.push({
+                    inlineData: {
+                        mimeType: isPdf ? 'application/pdf' : resolvedMime,
+                        data: params.fileBuffer.toString('base64')
+                    }
+                })
+            }
+
+            if (rawText) {
+                parts.push({
+                    text: `Parsed text from "${params.doc.fileName}" (Category: ${params.doc.category}):\n${rawText.slice(0, 38000)}`
+                })
+            }
+
+            parts.push({
+                text: `Extract ALL verified metadata and company profile particulars visible in this document (category hint: ${params.doc.category}). Never invent values.`
+            })
+
+            const response = await ai.models.generateContent({
+                model: GEMINI_TEXT_MODEL,
+                contents: { parts: parts as never },
+                config: {
+                    systemInstruction: [
+                        'You extract verified South African corporate compliance & tender knowledge vault details from uploaded files (CIPC CoR 14.3/15, SARS Tax PIN, CSD reports, B-BBEE certificates, Bank Confirmation letters, COIDA, Director IDs, CVs, Project References, Company Profiles, Certifications).',
+                        'Extract ONLY facts explicitly written in the document. Return "" for missing strings and [] for missing arrays.',
+                        'Format dates strictly as YYYY-MM-DD when clearly present.',
+                        'If postalAddress is not printed separately from physicalAddress, leave postalAddress as "".'
+                    ].join(' '),
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                        type: Type.OBJECT,
+                        properties: {
+                            docNumber: { type: Type.STRING },
+                            issueDate: { type: Type.STRING },
+                            expiryDate: { type: Type.STRING },
+                            companyName: { type: Type.STRING },
+                            tradingName: { type: Type.STRING },
+                            registrationNumber: { type: Type.STRING },
+                            taxPin: { type: Type.STRING },
+                            taxComplianceStatus: { type: Type.STRING },
+                            taxExpiryDate: { type: Type.STRING },
+                            vatNumber: { type: Type.STRING },
+                            csdNumber: { type: Type.STRING },
+                            csdStatus: { type: Type.STRING },
+                            bbbeeLevel: { type: Type.STRING },
+                            bbbeeCertificateNumber: { type: Type.STRING },
+                            bbbeeExpiryDate: { type: Type.STRING },
+                            cidbGrading: { type: Type.STRING },
+                            contactEmail: { type: Type.STRING },
+                            contactPhone: { type: Type.STRING },
+                            physicalAddress: { type: Type.STRING },
+                            postalAddress: { type: Type.STRING },
+                            capabilityStatement: { type: Type.STRING },
+                            bankingDetails: {
+                                type: Type.OBJECT,
+                                properties: {
+                                    bankName: { type: Type.STRING },
+                                    branchCode: { type: Type.STRING },
+                                    accountName: { type: Type.STRING },
+                                    accountNumber: { type: Type.STRING },
+                                    accountType: { type: Type.STRING }
+                                }
+                            },
+                            directors: {
+                                type: Type.ARRAY,
+                                items: {
+                                    type: Type.OBJECT,
+                                    properties: {
+                                        name: { type: Type.STRING },
+                                        idNumber: { type: Type.STRING },
+                                        role: { type: Type.STRING },
+                                        ownershipPercent: { type: Type.NUMBER }
+                                    }
+                                }
+                            },
+                            teamMembers: {
+                                type: Type.ARRAY,
+                                items: {
+                                    type: Type.OBJECT,
+                                    properties: {
+                                        name: { type: Type.STRING },
+                                        role: { type: Type.STRING },
+                                        qualification: { type: Type.STRING },
+                                        yearsExperience: { type: Type.NUMBER },
+                                        professionalReg: { type: Type.STRING }
+                                    }
+                                }
+                            },
+                            projectReferences: {
+                                type: Type.ARRAY,
+                                items: {
+                                    type: Type.OBJECT,
+                                    properties: {
+                                        client: { type: Type.STRING },
+                                        projectName: { type: Type.STRING },
+                                        contractValue: { type: Type.STRING },
+                                        period: { type: Type.STRING },
+                                        summary: { type: Type.STRING }
+                                    }
+                                }
+                            },
+                            certifications: {
+                                type: Type.ARRAY,
+                                items: {
+                                    type: Type.OBJECT,
+                                    properties: {
+                                        name: { type: Type.STRING },
+                                        issuer: { type: Type.STRING },
+                                        certificateNumber: { type: Type.STRING },
+                                        expiryDate: { type: Type.STRING }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+
+            const txt = (response.text ?? '').trim()
+            if (txt) {
+                aiParsed = JSON.parse(txt) as VaultDocAutoExtraction
+            }
+        } catch (err) {
+            console.warn('Gemini vault doc extraction fallback to regex:', err)
+        }
+    }
+
+    const merged: VaultDocAutoExtraction = {
+        ...regexFallback,
+        ...aiParsed,
+        registrationNumber: cleanText(aiParsed.registrationNumber || regexFallback.registrationNumber, 80),
+        csdNumber: cleanText(aiParsed.csdNumber || regexFallback.csdNumber, 60),
+        vatNumber: cleanText(aiParsed.vatNumber || regexFallback.vatNumber, 60),
+        contactEmail: cleanText(aiParsed.contactEmail || regexFallback.contactEmail, 160),
+        bbbeeLevel: cleanText(aiParsed.bbbeeLevel || regexFallback.bbbeeLevel, 80),
+        cidbGrading: cleanText(aiParsed.cidbGrading || regexFallback.cidbGrading, 80)
+    }
+
+    // 1. Update missing doc metadata (docNumber / issueDate / expiryDate)
+    const nextDocNumber = params.doc.docNumber || cleanText(merged.docNumber, 100)
+    const nextIssueDate = params.doc.issueDate || cleanText(merged.issueDate, 40)
+    const nextExpiryDate = params.doc.expiryDate || cleanText(merged.expiryDate, 40)
+    const nextExpiryState = computeDocExpiryStatus(nextExpiryDate)
+    const nextDocStatus = params.doc.status === 'superseded' ? 'superseded' : nextExpiryState === 'expired' ? 'expired' : 'active'
+
+    let updatedDoc = params.doc
+    if (
+        nextDocNumber !== (params.doc.docNumber || '') ||
+        nextIssueDate !== (params.doc.issueDate || '') ||
+        nextExpiryDate !== (params.doc.expiryDate || '') ||
+        nextDocStatus !== params.doc.status
+    ) {
+        const [savedDoc] = await db
+            .update(companyDocuments)
+            .set({
+                docNumber: nextDocNumber,
+                issueDate: nextIssueDate,
+                expiryDate: nextExpiryDate,
+                status: nextDocStatus,
+                updatedAt: new Date()
+            })
+            .where(eq(companyDocuments.id, params.doc.id))
+            .returning()
+        if (savedDoc) updatedDoc = savedDoc
+    }
+
+    // 2. Non-destructively fill empty structured fields on Company Profile
+    const patch: UpsertProfileInput = {}
+    const filled: string[] = []
+
+    const assignIfEmpty = (
+        key: keyof UpsertProfileInput,
+        currentVal: string | null | undefined,
+        candidate: string | undefined,
+        label: string
+    ) => {
+        const cleanCand = (candidate || '').trim()
+        if (!(currentVal || '').trim() && cleanCand) {
+            ;(patch as Record<string, unknown>)[key] = cleanCand
+            filled.push(label)
+        }
+    }
+
+    assignIfEmpty('companyName', profile.companyName, merged.companyName, 'Company Name')
+    assignIfEmpty('tradingName', profile.tradingName, merged.tradingName, 'Trading Name')
+    assignIfEmpty('registrationNumber', profile.registrationNumber, merged.registrationNumber, 'CIPC Registration No.')
+    assignIfEmpty('taxPin', profile.taxPin, merged.taxPin, 'SARS Tax PIN')
+    assignIfEmpty('taxExpiryDate', profile.taxExpiryDate, merged.taxExpiryDate, 'Tax Expiry Date')
+    assignIfEmpty('vatNumber', profile.vatNumber, merged.vatNumber, 'VAT Number')
+    assignIfEmpty('csdNumber', profile.csdNumber, merged.csdNumber, 'CSD Number')
+    assignIfEmpty('bbbeeLevel', profile.bbbeeLevel, merged.bbbeeLevel, 'B-BBEE Level')
+    assignIfEmpty('bbbeeCertificateNumber', profile.bbbeeCertificateNumber, merged.bbbeeCertificateNumber, 'B-BBEE Cert No.')
+    assignIfEmpty('bbbeeExpiryDate', profile.bbbeeExpiryDate, merged.bbbeeExpiryDate, 'B-BBEE Expiry')
+    assignIfEmpty('cidbGrading', profile.cidbGrading, merged.cidbGrading, 'CIDB Grading')
+    assignIfEmpty('contactEmail', profile.contactEmail, merged.contactEmail, 'Contact Email')
+    assignIfEmpty('contactPhone', profile.contactPhone, merged.contactPhone, 'Contact Phone')
+    assignIfEmpty('physicalAddress', profile.physicalAddress, merged.physicalAddress, 'Physical Address')
+    assignIfEmpty('capabilityStatement', profile.capabilityStatement, merged.capabilityStatement, 'Capability Statement')
+
+    const effectivePhysical = (patch.physicalAddress || profile.physicalAddress || '').trim()
+    const candidatePostal = (merged.postalAddress || '').trim() || effectivePhysical
+    if (!(profile.postalAddress || '').trim() && candidatePostal) {
+        patch.postalAddress = candidatePostal
+        filled.push('Postal Address')
+    }
+
+    if (
+        (profile.taxComplianceStatus === 'pending' || !profile.taxComplianceStatus) &&
+        merged.taxComplianceStatus &&
+        ['compliant', 'non_compliant'].includes(merged.taxComplianceStatus)
+    ) {
+        patch.taxComplianceStatus = merged.taxComplianceStatus
+        filled.push('Tax Compliance Status')
+    }
+
+    if ((profile.csdStatus === 'pending' || !profile.csdStatus) && merged.csdStatus && ['active', 'suspended'].includes(merged.csdStatus)) {
+        patch.csdStatus = merged.csdStatus
+        filled.push('CSD Status')
+    }
+
+    // Banking details
+    const curBank = profile.bankingDetails || {}
+    const candBank = merged.bankingDetails || {}
+    if (
+        (candBank.bankName || candBank.accountNumber || candBank.branchCode) &&
+        (!curBank.bankName || !curBank.accountNumber || !curBank.branchCode)
+    ) {
+        patch.bankingDetails = {
+            bankName: curBank.bankName || cleanText(candBank.bankName, 120) || '',
+            branchCode: curBank.branchCode || cleanText(candBank.branchCode, 40) || '',
+            accountName: curBank.accountName || cleanText(candBank.accountName, 160) || '',
+            accountNumber: curBank.accountNumber || cleanText(candBank.accountNumber, 60) || '',
+            accountType: curBank.accountType || cleanText(candBank.accountType, 60) || ''
+        }
+        filled.push('Banking Details')
+    }
+
+    // Directors
+    if (Array.isArray(merged.directors) && merged.directors.length > 0) {
+        const existingDirs = profile.directors || []
+        const existingNames = new Set(existingDirs.map((d) => d.name.trim().toLowerCase()))
+        const newDirs = merged.directors
+            .filter((d) => d.name && !existingNames.has(d.name.trim().toLowerCase()))
+            .map((d) => ({
+                name: cleanText(d.name, 140),
+                idNumber: cleanText(d.idNumber, 40) || undefined,
+                role: cleanText(d.role, 80) || 'Director',
+                ownershipPercent: typeof d.ownershipPercent === 'number' ? d.ownershipPercent : undefined
+            }))
+        if (newDirs.length > 0) {
+            patch.directors = [...existingDirs, ...newDirs]
+            filled.push(`Directors (+${newDirs.length})`)
+        }
+    }
+
+    // Team members / CVs
+    if (Array.isArray(merged.teamMembers) && merged.teamMembers.length > 0) {
+        const existingTeam = profile.teamMembers || []
+        const existingNames = new Set(existingTeam.map((t) => t.name.trim().toLowerCase()))
+        const newMembers = merged.teamMembers
+            .filter((t) => t.name && !existingNames.has(t.name.trim().toLowerCase()))
+            .map((t) => ({
+                name: cleanText(t.name, 140),
+                role: cleanText(t.role, 120) || 'Specialist',
+                qualification: cleanText(t.qualification, 160) || undefined,
+                yearsExperience: typeof t.yearsExperience === 'number' ? t.yearsExperience : undefined,
+                professionalReg: cleanText(t.professionalReg, 100) || undefined
+            }))
+        if (newMembers.length > 0) {
+            patch.teamMembers = [...existingTeam, ...newMembers]
+            filled.push(`Key Personnel (+${newMembers.length})`)
+        }
+    }
+
+    // Project references
+    if (Array.isArray(merged.projectReferences) && merged.projectReferences.length > 0) {
+        const existingRefs = profile.projectReferences || []
+        const existingProjKeys = new Set(existingRefs.map((p) => `${p.client}|${p.projectName}`.toLowerCase()))
+        const newRefs = merged.projectReferences
+            .filter((p) => (p.projectName || p.client) && !existingProjKeys.has(`${p.client}|${p.projectName}`.toLowerCase()))
+            .map((p) => ({
+                client: cleanText(p.client, 160),
+                projectName: cleanText(p.projectName, 200),
+                contractValue: cleanText(p.contractValue, 80) || undefined,
+                period: cleanText(p.period, 80) || undefined,
+                summary: cleanText(p.summary, 400) || undefined
+            }))
+        if (newRefs.length > 0) {
+            patch.projectReferences = [...existingRefs, ...newRefs]
+            filled.push(`Project References (+${newRefs.length})`)
+        }
+    }
+
+    // Certifications
+    if (Array.isArray(merged.certifications) && merged.certifications.length > 0) {
+        const existingCerts = profile.certifications || []
+        const existingCertKeys = new Set(existingCerts.map((c) => c.name.trim().toLowerCase()))
+        const newCerts = merged.certifications
+            .filter((c) => c.name && !existingCertKeys.has(c.name.trim().toLowerCase()))
+            .map((c) => ({
+                name: cleanText(c.name, 160),
+                issuer: cleanText(c.issuer, 160) || undefined,
+                certificateNumber: cleanText(c.certificateNumber, 100) || undefined,
+                expiryDate: cleanText(c.expiryDate, 40) || undefined
+            }))
+        if (newCerts.length > 0) {
+            patch.certifications = [...existingCerts, ...newCerts]
+            filled.push(`Certifications (+${newCerts.length})`)
+        }
+    }
+
+    if (filled.length > 0) {
+        await updateCompanyProfile(params.userId, params.actorEmail, patch, profile.id)
+    }
+
+    return {
+        updatedDoc,
+        autoFilledProfileFields: filled
+    }
+}
+
+export async function autofillProfileFromExistingVaultDocs(userId: string, actorEmail: string, companyId?: number | null) {
+    const profile = await getOrCreateProfile(userId, companyId)
+    const docs = await listVaultDocuments(userId, profile.id)
+    const activeDocs = docs.filter((d) => d.status !== 'superseded')
+    const allFilled = new Set<string>()
+    let processedCount = 0
+
+    for (const doc of activeDocs) {
+        let buf: Buffer | undefined
+        try {
+            buf = await readStorageFile(doc.storageKey)
+        } catch {
+            buf = undefined
+        }
+        const res = await extractAndMergeVaultDocument({
+            userId,
+            actorEmail,
+            companyId: profile.id,
+            doc,
+            fileBuffer: buf,
+            mimeType: doc.mimeType
+        })
+        res.autoFilledProfileFields.forEach((f) => allFilled.add(f))
+        processedCount++
+    }
+
+    const updatedProfile = await getOrCreateProfile(userId, profile.id)
+    return {
+        processedDocuments: processedCount,
+        autoFilledProfileFields: Array.from(allFilled),
+        profile: updatedProfile
     }
 }

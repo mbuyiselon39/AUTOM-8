@@ -151,6 +151,7 @@ export interface VaultCoverage {
 
 export interface TenderListItem {
     id: number
+    companyId?: number | null
     title: string
     referenceNumber: string | null
     issuingOrganization: string | null

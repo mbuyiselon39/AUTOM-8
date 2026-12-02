@@ -24,6 +24,7 @@ import {
     updateSubmissionChecklist
 } from '../services/tenderService.ts'
 import {
+    autofillProfileFromExistingVaultDocs,
     computeVaultComplianceCoverage,
     deleteVaultDocument,
     downloadVaultDocumentBuffer,
@@ -102,7 +103,8 @@ autom8Router.get('/me', async (req: AuthRequest, res) => {
 
 autom8Router.get('/vault/profile', async (req: AuthRequest, res) => {
     try {
-        const profile = await getOrCreateProfile(req.user!.uid)
+        const companyId = req.query.companyId ? parseId(String(req.query.companyId)) : undefined
+        const profile = await getOrCreateProfile(req.user!.uid, companyId)
         res.json(profile)
     } catch (error) {
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Failed to load profile') })
@@ -122,9 +124,23 @@ autom8Router.put('/vault/profile', async (req: AuthRequest, res) => {
     }
 })
 
+autom8Router.post('/vault/autofill-from-docs', async (req: AuthRequest, res) => {
+    try {
+        const companyId =
+            req.body?.companyId !== undefined && req.body?.companyId !== null && req.body?.companyId !== ''
+                ? parseId(String(req.body.companyId))
+                : undefined
+        const result = await autofillProfileFromExistingVaultDocs(req.user!.uid, req.user!.email || req.user!.uid, companyId)
+        res.json(result)
+    } catch (error) {
+        res.status(500).json({ error: sanitizeErrorMessage(error, 'Failed to extract profile details from Vault documents') })
+    }
+})
+
 autom8Router.get('/vault/coverage', async (req: AuthRequest, res) => {
     try {
-        const coverage = await computeVaultComplianceCoverage(req.user!.uid)
+        const companyId = req.query.companyId ? parseId(String(req.query.companyId)) : undefined
+        const coverage = await computeVaultComplianceCoverage(req.user!.uid, companyId)
         res.json(coverage)
     } catch (error) {
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Failed to calculate coverage') })
@@ -133,7 +149,8 @@ autom8Router.get('/vault/coverage', async (req: AuthRequest, res) => {
 
 autom8Router.get('/vault/documents', async (req: AuthRequest, res) => {
     try {
-        const docs = await listVaultDocuments(req.user!.uid)
+        const companyId = req.query.companyId ? parseId(String(req.query.companyId)) : undefined
+        const docs = await listVaultDocuments(req.user!.uid, companyId)
         res.json(docs)
     } catch (error) {
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Failed to list documents') })

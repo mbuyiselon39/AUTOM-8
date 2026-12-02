@@ -361,7 +361,8 @@ suiteRouter.post('/discovery/digest', async (req: AuthRequest, res) => {
 
 suiteRouter.get('/vault/radar', async (req: AuthRequest, res) => {
     try {
-        const radar = await getComplianceExpiryRadar(req.user!.uid, req.user!.email || req.user!.uid)
+        const companyId = req.query.companyId ? parseId(String(req.query.companyId)) : undefined
+        const radar = await getComplianceExpiryRadar(req.user!.uid, req.user!.email || req.user!.uid, companyId)
         res.json(radar)
     } catch (error) {
         res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load expiry radar' })
@@ -370,7 +371,8 @@ suiteRouter.get('/vault/radar', async (req: AuthRequest, res) => {
 
 suiteRouter.get('/vault/master-sync', async (req: AuthRequest, res) => {
     try {
-        const result = await detectMasterDataConflicts(req.user!.uid)
+        const companyId = req.query.companyId ? parseId(String(req.query.companyId)) : undefined
+        const result = await detectMasterDataConflicts(req.user!.uid, companyId)
         res.json(result)
     } catch (error) {
         res.status(500).json({ error: error instanceof Error ? error.message : 'Master data sync check failed' })

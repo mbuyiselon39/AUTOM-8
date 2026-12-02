@@ -59,13 +59,19 @@ export function PricingWorkspaceView({ tenderId, onNavigate, onTitleLoaded }: Pr
     const load = useCallback(async () => {
         setLoading(true)
         try {
-            const [detail, sched, prof] = await Promise.all([
-                apiRequest<{ tender: { title: string; referenceNumber?: string | null; issuingOrganization?: string | null } }>(
-                    `/api/autom8/tenders/${tenderId}`
-                ),
-                apiRequest<PricingScheduleRecord>(`/api/autom8/tenders/${tenderId}/pricing`),
-                apiRequest<CompanyProfile>('/api/autom8/vault/profile').catch(() => null)
+            const [detail, sched] = await Promise.all([
+                apiRequest<{
+                    tender: {
+                        title: string
+                        companyId?: number | null
+                        referenceNumber?: string | null
+                        issuingOrganization?: string | null
+                    }
+                }>(`/api/autom8/tenders/${tenderId}`),
+                apiRequest<PricingScheduleRecord>(`/api/autom8/tenders/${tenderId}/pricing`)
             ])
+            const companyQuery = detail.tender.companyId ? `?companyId=${detail.tender.companyId}` : ''
+            const prof = await apiRequest<CompanyProfile>(`/api/autom8/vault/profile${companyQuery}`).catch(() => null)
             onTitleLoaded?.(detail.tender.title)
             setTenderMeta(detail.tender)
             setProfile(prof)

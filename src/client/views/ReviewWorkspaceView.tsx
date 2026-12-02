@@ -56,12 +56,13 @@ export function ReviewWorkspaceView({ tenderId, onNavigate, onTitleLoaded }: Rev
         setLoading(true)
         setError(null)
         try {
-            const [data, syncRes, profRes] = await Promise.all([
-                apiRequest<TenderDetail>(`/api/autom8/tenders/${tenderId}`),
-                apiRequest<{ conflicts: MasterDataConflictItem[] }>('/api/autom8/vault/master-sync').catch(() => ({
+            const data = await apiRequest<TenderDetail>(`/api/autom8/tenders/${tenderId}`)
+            const companyQuery = data.tender.companyId ? `?companyId=${data.tender.companyId}` : ''
+            const [syncRes, profRes] = await Promise.all([
+                apiRequest<{ conflicts: MasterDataConflictItem[] }>(`/api/autom8/vault/master-sync${companyQuery}`).catch(() => ({
                     conflicts: []
                 })),
-                apiRequest<CompanyProfile>('/api/autom8/vault/profile').catch(() => null)
+                apiRequest<CompanyProfile>(`/api/autom8/vault/profile${companyQuery}`).catch(() => null)
             ])
             setDetail(data)
             setMasterConflicts(syncRes.conflicts || [])
@@ -117,7 +118,11 @@ export function ReviewWorkspaceView({ tenderId, onNavigate, onTitleLoaded }: Rev
         let cancelled = false
         setOverlayLoading(true)
         setOverlayError(null)
-        fillPdfCoordinatesAndInspect(origPdfBytes, detail.formFields, profile)
+        fillPdfCoordinatesAndInspect(origPdfBytes, detail.formFields, profile, {
+            title: detail.tender.title,
+            referenceNumber: detail.tender.referenceNumber,
+            issuingOrganization: detail.tender.issuingOrganization
+        })
             .then((res) => {
                 if (!cancelled) setOverlayResult(res)
             })
@@ -213,7 +218,9 @@ export function ReviewWorkspaceView({ tenderId, onNavigate, onTitleLoaded }: Rev
     }
 
     const isProfileSyncableField = (fieldKey: string) =>
-        /(legal_name|company_name|registration|physical_address|vat|tax_pin|csd|bbbee_level|cidb|email|phone)/i.test(fieldKey)
+        /(legal_name|company_name|contractor_name|trading_name|registration|physical_address|postal_address|vat|tax_pin|csd|bbbee_level|cidb|email|phone|signatory)/i.test(
+            fieldKey
+        )
 
     const handleSyncToProfile = async (field: FormFieldRecord) => {
         const val = (draftValues[field.id] ?? field.value ?? '').trim()

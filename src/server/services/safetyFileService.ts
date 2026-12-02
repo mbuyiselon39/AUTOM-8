@@ -6,7 +6,7 @@ import { generateStructuredJson, generateTextContent, ThinkingLevel, Type } from
 import { assertAllowedEnum, cleanText } from '../lib/security.ts'
 import { recordAuditLog } from './auditService.ts'
 import { retrieveRelevantVaultChunks } from './ragService.ts'
-import { getOrCreateProfile } from './vaultService.ts'
+import { getOrCreateProfile, listVaultDocuments } from './vaultService.ts'
 
 export const DEFAULT_OHS_SECTIONS: Array<Omit<SafetyFileSectionItem, 'content' | 'status'>> = [
     { id: 'sec-1', code: 'SF-01', title: 'OHS Policy & Management Commitment (Sec 7)', mode: 'ai' },
@@ -127,6 +127,40 @@ export async function getOrCreateTenderSafetyFile(userId: string, actorEmail: st
     if (existing) return existing
 
     const profile = await getOrCreateProfile(userId, tender.companyId)
+    const vaultDocs = await listVaultDocuments(userId, profile.id)
+    const coidaDoc = vaultDocs.find((d) => d.category === 'insurance' && d.status !== 'superseded')
+
+    const initialSections = buildInitialSections().map((sec) => {
+        if (sec.id === 'sec-2' && coidaDoc) {
+            return {
+                ...sec,
+                status: 'needs_review' as const,
+                content: `Linked Knowledge Vault Document: ${coidaDoc.title} (${coidaDoc.fileName})${
+                    coidaDoc.docNumber ? ` | Ref: ${coidaDoc.docNumber}` : ''
+                }${coidaDoc.expiryDate ? ` | Expiry: ${coidaDoc.expiryDate}` : ''}. Verify Letter of Good Standing covers contract scope.`,
+                sourceNote: 'Auto-linked from Company Knowledge Vault',
+                updatedAt: new Date().toISOString()
+            }
+        }
+        return sec
+    })
+
+    const primaryDirector = profile.directors?.[0]
+    const initialAppointments: SafetyAppointmentItem[] = DEFAULT_APPOINTMENT_SKELETONS.map((a, idx) => {
+        if (idx === 0 && primaryDirector?.name) {
+            return {
+                ...a,
+                id: `app-${Date.now()}-${idx}`,
+                personName: primaryDirector.name,
+                idOrRegNumber: primaryDirector.idNumber || ''
+            }
+        }
+        return {
+            ...a,
+            id: `app-${Date.now()}-${idx}`
+        }
+    })
+
     const [created] = await db
         .insert(safetyFiles)
         .values({
@@ -135,12 +169,12 @@ export async function getOrCreateTenderSafetyFile(userId: string, actorEmail: st
             tenderId,
             title: `${tender.title} — OHS Safety File`,
             clientName: tender.issuingOrganization || '',
-            siteLocation: '',
+            siteLocation: profile.physicalAddress || '',
             contractorName: profile.companyName || '',
             projectScope: tender.title,
-            sections: buildInitialSections(),
+            sections: initialSections,
             hazards: [],
-            appointments: [],
+            appointments: initialAppointments,
             status: 'draft'
         })
         .returning()
@@ -481,7 +515,7 @@ export async function importExpertOhsTemplates(userId: string, actorEmail: strin
 
     return updateSafetyFile(userId, actorEmail, id, {
         sections: nextSections,
-        appointments: nextAppointments
+        appointments: nextAppointments ?? []
     })
 }
 
