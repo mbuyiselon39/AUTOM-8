@@ -26,19 +26,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          bun-version: 1.3.5
+          node-version: 22
+          cache: npm
 
-      - name: Install dependencies from the committed lockfile
-        run: bun install --frozen-lockfile
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
 
       - name: Lint
-        run: bun run lint
+        run: npm run lint
 
       - name: Build production client
-        run: bun run build
+        run: npm run build
 
       - name: Verify built SPA entry and JavaScript bundle
         shell: bash
@@ -54,4 +55,4 @@ jobs:
           echo "Built SPA entry and JavaScript bundle are present: $asset"
 
       - name: Run Agentflow tests
-        run: bun run test
+        run: npm run test
