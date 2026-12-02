@@ -1,0 +1,8 @@
+{
+  "name": "Autom8 — Tender Automation & Compliance",
+  "description": "AI-powered Tender Automation & Compliance platform with Company Knowledge Vault, layout-aware PDF/DOCX parsing & OCR, compliance advisory, SBD form autofill, split-screen HITL review, export packager, and integrated Flowise Agentflow studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

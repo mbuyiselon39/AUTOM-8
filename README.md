@@ -1,11 +1,93 @@
+<!-- markdownlint-disable MD030 -->
+
+<p align="center">
+<img src="./packages/ui/public/logo512.png" width="120">
+</p>
+
 <div align="center">
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+# Autom8 — Tender Automation & Compliance
 
-  <h1>Built with AI Studio</h2>
+AI-powered tender automation platform. Ingest RFQs, RFPs and RFBs, extract requirements,
+cross-reference your Company Knowledge Vault, advise on compliance and win probability,
+auto-populate returnable forms (SBD 1 / 4 / 6.1, pricing schedules), review with a
+human-in-the-loop split screen, and export a submission-ready ZIP.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+Autom8 is built on the integrated Flowise automation engine (chatflows, agentflows,
+assistants, tools, credentials and document stores remain fully functional).
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+[![GitHub](https://img.shields.io/badge/github-mbuyiselon39%2FAutom8-blue)](https://github.com/mbuyiselon39/Autom8)
 
 </div>
+
+## ✨ Core Features
+
+1. **Company Knowledge Vault** — structured company profile (registration, tax PIN, CSD,
+   B-BBEE, banking, directors, project references, team) plus vectorized documents for RAG.
+2. **Tender Ingestion & Parsing** — drag-and-drop PDF/DOCX upload with layout-aware parsing
+   (page markers, tables, checkboxes preserved).
+3. **AI Requirement Analysis & Advisory** — mandatory-requirements checklist, disqualification
+   red flags, evaluation-criteria breakdown, strategic win advice and a win-probability score.
+4. **Automated Form Filling** — vault → SBD/pricing field mapping with per-field confidence;
+   low-confidence fields flagged yellow in the split-screen HITL review UI.
+5. **Final Export** — compiled submission ZIP (filled forms, drafted proposal, annexures,
+   MANIFEST.txt) in tender-requested order.
+
+## 🏗 Architecture
+
+See [docs/AUTOM8_ARCHITECTURE.md](./docs/AUTOM8_ARCHITECTURE.md) for the full system
+architecture, database schema, API surface and folder structure.
+
+```
+packages/
+  server/   Express + TypeORM API (Flowise engine + Autom8 tender pipeline)
+  ui/       React + MUI web app (Tenders, Tender Detail, Review Workspace, Knowledge Vault)
+  components/  Flowise node components (unchanged)
+  agentflow/   Agentflow engine (unchanged)
+  observe/     Observability (unchanged)
+```
+
+## ⚡ Quick Start
+
+Prerequisites: Node.js ^24, pnpm ^10.
+
+```bash
+pnpm install
+pnpm build
+pnpm start
+```
+
+Then open http://localhost:3000 — the app lands on **Tenders** by default.
+
+### Autom8 configuration (`.env`)
+
+```bash
+# Optional LLM (OpenAI-compatible). Without it, Autom8 runs offline heuristic mode.
+AUTOM8_LLM_API_KEY=sk-...
+AUTOM8_LLM_BASE_URL=https://api.openai.com/v1
+AUTOM8_LLM_MODEL=gpt-4o
+AUTOM8_EMBEDDING_MODEL=text-embedding-3-small
+# Storage root (default ~/.flowise/autom8)
+AUTOM8_STORAGE_PATH=
+AUTOM8_LOW_CONFIDENCE_THRESHOLD=0.8
+```
+
+### Workflow
+
+1. Open **Knowledge Vault** — complete your company profile and upload compliance
+   documents (registration, tax, CSD, B-BBEE, banking, director IDs, CVs…).
+2. Open **Tenders** → **New Tender** — add title/reference and drop tender documents.
+3. On the tender dashboard click **Analyze** — review the briefing, red flags,
+   evaluation criteria and win probability.
+4. Click **Autofill**, then **Review** — verify yellow low-confidence fields in the
+   split-screen workspace.
+5. Click **Export ZIP** — download the submission-ready package.
+
+## 🔌 API
+
+All endpoints are mounted under `/api/v1/tender` and require the standard JWT
+(`x-request-from: internal`). See the architecture doc §2.5 for the full route map.
+
+## 📄 License
+
+See [LICENSE.md](./LICENSE.md).
