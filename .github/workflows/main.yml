@@ -50,7 +50,7 @@ jobs:
           fi
           asset="$(grep -oE 'src="[^"]+\.js"' dist/client/index.html | head -n 1 | cut -d '"' -f 2)"
           test -n "$asset"
-          test -s "dist/client${asset#/}"
+          test -s "dist/client/${asset#/}"
           echo "Built SPA entry and JavaScript bundle are present: $asset"
 
       - name: Run Agentflow tests
