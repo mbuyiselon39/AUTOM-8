@@ -54,4 +54,4 @@ jobs:
           echo "Built SPA entry and JavaScript bundle are present: $asset"
 
       - name: Run Agentflow tests
-        run: npm run test
+        run: npm --prefix packages/agentflow test
