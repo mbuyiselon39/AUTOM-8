@@ -80,7 +80,7 @@
         "tmp": ">=0.2.4",
         "@elastic/transport": ">=8.9.3",
         "@modelcontextprotocol/sdk": ">=1.25.2",
-        "multer": "2.2.0",
+        "multer": "^2.2.0",
         "@anthropic-ai/sdk": "^0.73.0",
         "@google/generative-ai": "^0.24.0",
         "@grpc/grpc-js": "^1.10.10",
