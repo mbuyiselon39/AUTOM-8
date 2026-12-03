@@ -121,7 +121,8 @@
         "lodash": "^4.17.21",
         "lowlight": "^3.3.0",
         "tippy.js": "^6.3.7",
-        "uuid": "^10.0.0"
+        "uuid": "^10.0.0",
+        "@tiptap/suggestion": "^3.20.4"
     },
     "devDependencies": {
         "@testing-library/jest-dom": "^6.6.3",
