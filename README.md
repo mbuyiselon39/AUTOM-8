@@ -49,12 +49,12 @@ packages/
 
 ## ⚡ Quick Start
 
-Prerequisites: Node.js 24 and Bun 1.3.5 (the repository's committed `bun.lock` is the dependency source of truth).
+Prerequisites: Node.js 22 or newer and npm 10 or newer.
 
 ```bash
-bun install --frozen-lockfile
-bun run build
-bun run start
+npm install
+npm run build
+npm run start
 ```
 
 Then open http://localhost:3000 — the app lands on **Tenders** by default. The Vite client build is emitted to `dist/client`.
