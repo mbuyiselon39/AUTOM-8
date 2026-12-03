@@ -13,8 +13,7 @@ cross-reference your Company Knowledge Vault, advise on compliance and win proba
 auto-populate returnable forms (SBD 1 / 4 / 6.1, pricing schedules), review with a
 human-in-the-loop split screen, and export a submission-ready ZIP.
 
-Autom8 is built on the integrated Flowise automation engine (chatflows, agentflows,
-assistants, tools, credentials and document stores remain fully functional).
+Autom8 presents its integrated automation engine under the **ndlela_style** name. Existing workflow definitions, assistants, tools, credentials, document stores and API compatibility remain intact.
 
 [![GitHub](https://img.shields.io/badge/github-mbuyiselon39%2FAutom8-blue)](https://github.com/mbuyiselon39/Autom8)
 
@@ -40,9 +39,9 @@ architecture, database schema, API surface and folder structure.
 
 ```
 packages/
-  server/   Express + TypeORM API (Flowise engine + Autom8 tender pipeline)
+  server/   Express + TypeORM API (automation engine + Autom8 tender pipeline)
   ui/       React + MUI web app (Tenders, Tender Detail, Review Workspace, Knowledge Vault)
-  components/  Flowise node components (unchanged)
+  components/  Automation node components (internal packages preserved)
   agentflow/   Agentflow engine (unchanged)
   observe/     Observability (unchanged)
 ```

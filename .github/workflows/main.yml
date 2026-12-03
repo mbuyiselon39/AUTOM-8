@@ -37,6 +37,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Type-check backend and shared server code
+        run: npm run typecheck:backend
+
       - name: Build production client
         run: npm run build
 
@@ -55,3 +58,25 @@ jobs:
 
       - name: Run Agentflow tests
         run: npm --prefix packages/agentflow test
+
+      - name: Smoke-test production Express backend
+        shell: bash
+        run: |
+          npm run start > /tmp/autom8-backend.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:3000/api/health > /tmp/autom8-health.json; then
+              cat /tmp/autom8-health.json
+              grep -q '"status":"ok"' /tmp/autom8-health.json
+              exit 0
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              cat /tmp/autom8-backend.log
+              exit 1
+            fi
+            sleep 2
+          done
+          cat /tmp/autom8-backend.log
+          echo "Express backend did not become healthy within 60 seconds."
+          exit 1

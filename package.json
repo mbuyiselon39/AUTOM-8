@@ -18,7 +18,8 @@
         "lint": "eslint \"server.ts\" \"src/**/*.{ts,tsx}\" \"packages/agentflow/src/**/*.{js,jsx,ts,tsx}\"",
         "lint-fix": "npm run lint -- --fix",
         "quick": "pretty-quick --staged",
-        "build:docker": "npm run build"
+        "build:docker": "npm run build",
+        "typecheck:backend": "tsc --noEmit --pretty false -p tsconfig.json"
     },
     "lint-staged": {
         "*.{js,jsx,ts,tsx,json,md}": "eslint --fix"
@@ -121,7 +122,7 @@
             ]
         ]
     },
-    "description": "Autom8 — Tender Automation & Compliance platform (powered by the Flowise automation engine)",
+    "description": "Autom8 — Tender Automation & Compliance platform with the Ndlela Style automation experience",
     "dependencies": {
         "@emotion/react": "^11.14.0",
         "@emotion/styled": "^11.14.1",
